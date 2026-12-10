@@ -61,6 +61,11 @@ this is intended. The volume check is on (`ignore_volume_check: false`); dc crea
 **Update:** `git pull`, on a new version check the tags in `docker-compose.yml`, `docker compose build`,
 `dc app dc-access up`.
 
+**Update to 0.5.0:** the broker now has two sockets (`var/api/`, `var/host/` instead of `var/run/`) and checks the
+tokens itself; API and broker must be updated together: `git pull`, `docker compose build`, `dc app dc-access up`.
+`clients.yml` stays where it is (`cfg/`, now read by both). The old directory `var/run/` can be removed. Check your
+policy for an `allow` rule with `clients: [host]` and `commands: ["*"]` and remove it if you do not need it.
+
 **Approvals:** set up ntfy as a separate dc app ([`examples/ntfy/README.md`](examples/ntfy/README.md)), set
 `NTFY_URL`, `NTFY_TOPIC`, `NTFY_TOKEN` in `.env` (below `#dc-end`), `dc app dc-access up`; the log shows
 `approval via ntfy: …`. Test: `./broker-test --client agent node1 uptime` → push, approve, result.
@@ -72,7 +77,11 @@ Reload without restart: `docker kill -s HUP dc-access`. If the new policy is inv
 active (see log). At startup: invalid or missing policy → the broker does not start.
 
 - Rules are checked in order; the first match wins, otherwise `default`.
-- `clients` / `nodes`: names or `"*"` (default `"*"`).
+- `clients`: names, `"@group"` or `"*"` (default `"*"`); `nodes`: names or `"*"` (default `"*"`).
+- `groups` (optional, top level): client groups, e.g. `groups: {agents: [agent, agent2]}`; in a rule
+  `clients: ["@agents", ops]` (groups and names can be mixed). Unknown groups in a rule, empty groups, invalid
+  names or `host` as a member make the policy invalid. `/policy` shows a client only its own rules, never group
+  members.
 - `node_types`: node types from `node.yml` (`ping`, `sshd`, `dock`, `dc`, `dcc`) or `"*"` (default). The rule
   then applies only to nodes of that type, e.g. `[dcc]` for dc commands (only dcc nodes have the dc framework; `dc` is a worker), `[sshd, dock, dc, dcc]` for
   ssh commands. If a node's type is unknown, the rule does not match. The broker reads the types at
@@ -89,7 +98,8 @@ active (see log). At startup: invalid or missing policy → the broker does not 
 - `deny` is not a sandbox: a denied command wrapped in a chain no longer matches the
   deny rule and falls back to `default`. So keep `default: approve` (or `deny`).
 
-Client names: `host` = direct socket access on the manager (`broker-test`), otherwise the name from `clients.yml`.
+Client names: `host` = host socket on the manager (`broker-test`), otherwise the name the broker derives from the
+token via `clients.yml`.
 
 ## Clients (API tokens)
 
@@ -168,27 +178,35 @@ Options go **before** the node.
 
 ## Broker (socket)
 
-Socket in the container: `/run/dc-broker/broker.sock`, on the host:
-`/Volumes/Apps/dc-access/var/run/broker.sock`. Protocol: line-delimited JSON.
+The broker listens on **two** Unix sockets in separate directories. Protocol: line-delimited JSON.
+
+| Socket | In the container | On the host | Who | Client name |
+|---|---|---|---|---|
+| API socket | `/run/dc-broker/api/api.sock` (0666) | `/Volumes/Apps/dc-access/var/api/api.sock` | only the `api` container (mounts only this directory) | **from the bearer token** in `"auth"`, checked by the broker against `clients.yml`; a `"client"` field is ignored, `host` is impossible |
+| host socket | `/run/dc-broker/host/host.sock` (0600) | `/Volumes/Apps/dc-access/var/host/host.sock` | root on the manager (`broker-test`) | `host`, or the `"client"` given in the request (the caller is root anyway) |
+
+So a taken-over API container only gets the rights of the tokens that pass through it.
 
 ```text
-→ {"op": "run", "client": "host", "node": "manager", "command": "uptime", "timeout": 30}
-← {"rc": 0, "stdout": "...", "stderr": "", "truncated": false, "effect": "allow", "rule": 1}
-→ {"op": "policy", "client": "agent"}
+→ {"op": "run", "auth": "<token>", "node": "node1", "command": "uptime", "timeout": 30}     # API socket
+← {"rc": 0, "stdout": "...", "stderr": "", "truncated": false, "effect": "allow", "rule": 1, "status": "done"}
+→ {"op": "policy", "auth": "<token>"}
 ← {"policy": {"client": "agent", "default": "approve", "rules": [...]}}
-→ {"op": "run", "client": "agent", "node": "node1", "command": "cat /etc/hostname"}      # approve
+→ {"op": "run", "auth": "<token>", "node": "node1", "command": "cat /etc/hostname"}      # approve
 ← {"status": "pending", "id": "<id>", "expires": "…", "hash": "…", "effect": "approve", "rule": null}
-→ {"op": "batch", "client": "agent", "title": "…", "steps": [{"node", "command", "timeout"}], "mode": "continue", "parallel": 1}
+→ {"op": "batch", "auth": "<token>", "title": "…", "steps": [{"node", "command", "timeout"}], "mode": "continue", "parallel": 1}
 ← {"status": "pending|running", "id": "<id>", …}
-→ {"op": "get", "client": "agent", "id": "<id>", "wait": 60}      ← {"request": {…, "status", "steps": […]}}
-→ {"op": "list", "client": "agent"}                               ← {"requests": […]}
-→ {"op": "decide", "id": "<id>", "decision": "approve|deny", "token": "…"}   ← {"result": "ok", …}
-→ {"op": "view", "id": "<id>", "token": "…"}                  ← {"request": {…}}
+→ {"op": "get", "auth": "<token>", "id": "<id>", "wait": 60}      ← {"request": {…, "status", "steps": […]}}
+→ {"op": "list", "auth": "<token>"}                               ← {"requests": […]}
+→ {"op": "decide", "id": "<id>", "decision": "approve|deny", "token": "…"}   ← {"result": "ok", …}   (no "auth")
+→ {"op": "view", "id": "<id>", "token": "…"}                  ← {"request": {…}}                       (no "auth")
+→ {"op": "run", "node": "node1", "command": "uptime"}                                     # host socket: client host
+→ {"op": "run", "client": "agent", "node": "node1", "command": "uptime"}                  # host socket: test as agent
 ```
 
-Without `op`, `run` applies; without `client`, `host` applies. On errors, additionally `"error"`:
-`bad-request`, `bad-command` (rc 22), `unknown-node` (rc 2), `not-allowed`, `approval-unavailable` (rc 77),
-`timeout` (rc 124), `ssh-spawn` (rc 127).
+Without `op`, `run` applies. On errors, additionally `"error"`: `bad-request`, `bad-command` (rc 22),
+`unknown-node` (rc 2), `unauthorized` (API socket without or with unknown token), `not-allowed`,
+`approval-unavailable` (rc 77), `timeout` (rc 124), `ssh-spawn` (rc 127).
 
 Log of every run request (client, node, command, effect, rule, rc, duration; without output):
 `/Volumes/Logs/dc-access/broker.jsonl`. Requests additionally log `event` `request` (ID, hash, steps),
@@ -212,7 +230,9 @@ Test directly on the manager (as root):
 |--------------------------|------------------------------------|---------------------------------------------------|
 | `NODES_DIR`              | `/root/dc/nodes`                   | Directory with the node folders                   |
 | `MDE_DC_HOST_DIR`        | `$NODES_DIR`                       | Base for `${…}` paths (e.g. keys) in node.yml     |
-| `BROKER_SOCKET`          | `/run/dc-broker/broker.sock`       | Socket path of the broker                         |
+| `BROKER_API_SOCKET`      | `/run/dc-broker/api/api.sock`      | API socket (directory mounted into `api`)         |
+| `BROKER_HOST_SOCKET`     | `/run/dc-broker/host/host.sock`    | host socket (root only; must be in another directory) |
+| `BROKER_CLIENTS`         | `/etc/dc-broker/clients.yml`       | API tokens (hashes), checked by the broker        |
 | `BROKER_POLICY`          | `/etc/dc-broker/policy.yml`        | Policy file                                       |
 | `BROKER_AUDIT_LOG`       | `/var/log/dc-broker/broker.jsonl`  | Audit log (JSONL)                                 |
 | `BROKER_CONNECT_TIMEOUT` | `10`                               | ssh `ConnectTimeout` in seconds                   |
@@ -222,7 +242,8 @@ Test directly on the manager (as root):
 | `BROKER_LOG_COMMANDS`    | `1`                                | Log commands to the container log (`0` = off)     |
 
 Service `api`: `API_PORT` (8080), `API_CLIENTS` (`/etc/dc-access/clients.yml`), `API_BASE_URL`
-(for `/help`), `BROKER_SOCKET`.
+(for `/help`), `BROKER_SOCKET` (`/run/dc-broker/api.sock`). The `api` container runs as uid 10001 and only sees the
+directory of the API socket.
 
 ## Example: batch request
 
@@ -242,6 +263,8 @@ reports the summary per node.
 ## Security model and limits
 
 - **Keys only in the broker.** Agents and `api` never see SSH keys, only command and result.
+- **The broker never trusts a client name from the API side.** On the API socket the client comes only from the bearer
+  token, which the broker checks itself; `host` exists only on a separate socket the `api` container cannot see.
 - **Tokens only as hashes** (`clients.yml`, sha256, constant-time comparison). Approval tokens are
   one-time tokens per request and action, also stored only as hashes.
 - **ssh without a local shell** (argv), the node must be known, commands with a leading `-` are rejected.
@@ -254,7 +277,8 @@ reports the summary per node.
     dc-access and ntfy, or operate only in a trusted network.
   - The broker container is privileged (`network_mode: host`, `SYS_ADMIN`, `/dev/fuse` for sshfs) and holds all
     SSH keys. Whoever takes over the broker reaches all nodes.
-  - The client `host` (direct socket on the manager) may do anything except `deny` – intended for the admin.
+  - The client `host` (host socket, root on the manager) gets whatever the policy grants it. The example policy grants
+    it nothing special; root on the manager has ssh and dc anyway.
   - `deny` is not a sandbox (see [Policy](#policy)); keep `default: approve` or `deny`.
 
 ## Good to know
@@ -292,7 +316,7 @@ AGENTS.md                 # notes for AI agents
 broker-test               # host client for the broker socket (client host)
 dc-run                    # client for the HTTP API (agents)
 examples/                 # policy.yml, clients.yml, ntfy/ (template dc app ntfy)
-tests/                    # test_policy.py, test_approvals.py
+tests/                    # test_policy.py, test_approvals.py, test_sockets.py
 LICENSE                   # MIT
 build/                    # image dc-access (broker)
 ├── Dockerfile
@@ -301,6 +325,7 @@ build/                    # image dc-access (broker)
 ├── broker.py             # command broker on Unix socket
 ├── policy.py             # policy engine
 ├── approvals.py          # requests, approval via ntfy, batch requests
+├── clients.py            # API tokens (clients.yml) checked by the broker
 └── bashrc                # fixed prompt "dc-access"
 build-api/                # image dc-access-api
 ├── Dockerfile

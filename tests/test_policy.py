@@ -158,8 +158,6 @@ class ValidateTest(unittest.TestCase):
         self.bad({"approval_timeout": 0})
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class NodeTypesTest(unittest.TestCase):
@@ -240,3 +238,53 @@ class EmbeddedParamTest(unittest.TestCase):
             with self.assertRaises(PolicyError):
                 Policy({"rules": [{"effect": "allow", "clients": ["ki"], "commands": [tpl],
                                    "params": params}]})
+
+
+class GroupTest(unittest.TestCase):
+    def setUp(self):
+        self.p = Policy({"default": "deny",
+                         "groups": {"agents": ["agent", "agent2"], "ops": ["mok"]},
+                         "rules": [
+                             {"effect": "allow", "clients": ["@agents"], "commands": ["uptime"]},
+                             {"effect": "approve", "clients": ["@ops", "agent"], "commands": ["dc app {a} up"],
+                              "params": {"a": "web"}},
+                             {"effect": "allow", "clients": ["@ops"], "commands": ["*"]}]})
+
+    def test_members_get_rule(self):
+        self.assertEqual(self.p.decide("agent", "n", "uptime")[0], "allow")
+        self.assertEqual(self.p.decide("agent2", "n", "uptime")[0], "allow")
+        self.assertEqual(self.p.decide("mok", "n", "uptime")[0], "allow")       # via rule 2 ("*")
+        self.assertEqual(self.p.decide("other", "n", "uptime")[0], "deny")
+        self.assertEqual(self.p.decide("host", "n", "uptime")[0], "deny")
+
+    def test_mixed_names_and_groups(self):
+        self.assertEqual(self.p.decide("agent", "n", "dc app web up")[0], "approve")
+        self.assertEqual(self.p.decide("mok", "n", "dc app web up")[0], "approve")
+        self.assertEqual(self.p.decide("agent2", "n", "dc app web up")[0], "deny")
+
+    def test_group_counts_as_explicit_for_allow_wildcard(self):
+        self.assertEqual(self.p.decide("mok", "n", "cat /etc/hostname")[0], "allow")
+        self.assertEqual(self.p.decide("agent", "n", "cat /etc/hostname")[0], "deny")
+
+    def test_describe_hides_members(self):
+        d = self.p.describe("agent")
+        self.assertNotIn("groups", d)
+        self.assertEqual([r["rule"] for r in d["rules"]], [0, 1])
+        self.assertNotIn("mok", str(d))
+
+    def test_invalid_groups(self):
+        for raw in [{"groups": {"g": []}, "rules": []},
+                    {"groups": {"g": ["host"]}, "rules": []},
+                    {"groups": {"g": ["a b"]}, "rules": []},
+                    {"groups": {"g x": ["a"]}, "rules": []},
+                    {"groups": ["a"], "rules": []},
+                    {"groups": {"g": ["a"]}, "rules": [{"effect": "allow", "clients": ["@typo"],
+                                                        "commands": ["uptime"]}]},
+                    {"rules": [{"effect": "allow", "clients": ["@g"], "commands": ["uptime"]}]}]:
+            with self.assertRaises(PolicyError):
+                Policy(raw)
+
+
+if __name__ == "__main__":
+    unittest.main()
+

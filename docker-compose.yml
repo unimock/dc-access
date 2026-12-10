@@ -5,7 +5,7 @@ services:
   # by policy. Uses the WireGuard tunnels in the host namespace (they must exist before the broker starts).
   broker:
     build: ./build
-    image: dc-access:0.4.1
+    image: dc-access:0.5.0
     restart: unless-stopped
     container_name: ${DC_ENV_NAME}
     network_mode: host
@@ -24,7 +24,10 @@ services:
     volumes:
       # node directory with keys: outside ${DC_VOL_*} -> only a hint (💡) in "dc config check".
       - /root/dc/nodes:/root/dc/nodes:ro
-      - ${DC_VOL_var}/run:/run/dc-broker
+      # two sockets in separate directories: api/ is also mounted into the api container,
+      # host/ only here (broker-test on the host as root)
+      - ${DC_VOL_var}/api:/run/dc-broker/api
+      - ${DC_VOL_var}/host:/run/dc-broker/host
       # directory instead of a single file: sed -i/editors replace the file (new inode),
       # a file bind mount would then keep seeing the old version.
       - ${DC_VOL_cfg}:/etc/dc-broker:ro
@@ -33,17 +36,18 @@ services:
   # HTTP API without keys: bearer token -> client name, forwarded to the broker socket.
   api:
     build: ./build-api
-    image: dc-access-api:0.4.1
+    image: dc-access-api:0.5.0
     restart: unless-stopped
     container_name: ${DC_ENV_NAME}-api
     hostname: ${DC_ENV_NAME}-api
+    user: "10001:10001"                  # never root (the broker trusts no client name from this side anyway)
     depends_on:
       - broker
     environment:
       - TZ=Europe/Berlin
       - API_BASE_URL=${DC_ENV_TRAEFIK_SCHEME:-http}://${DC_ENV_TRAEFIK_URL}
     volumes:
-      - ${DC_VOL_var}/run:/run/dc-broker
+      - ${DC_VOL_var}/api:/run/dc-broker    # only the API socket, never the host socket
       - ${DC_VOL_cfg}:/etc/dc-access:ro    # directory (see above), clients.yml is used
     labels:
       # http only for now (entrypoint "http"), https will follow with the home CA

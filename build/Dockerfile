@@ -25,6 +25,7 @@ COPY ssh-config-gen.py  /usr/local/bin/ssh-config-gen.py
 COPY broker.py          /usr/local/bin/broker.py
 COPY policy.py          /usr/local/bin/policy.py
 COPY approvals.py       /usr/local/bin/approvals.py
+COPY clients.py         /usr/local/bin/clients.py
 RUN chmod +x /usr/local/bin/entrypoint-ssh.sh /usr/local/bin/ssh-config-gen.py \
              /usr/local/bin/broker.py
 

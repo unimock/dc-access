@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """dc-broker - runs SSH commands on the nodes and returns the result.
 
-Runs in dc-access (where the SSH keys live) and listens on a Unix domain socket that is
-shared via a named volume with the (future) web UI. The web UI has NO access to the
-keys - it only sends {node, command} and gets {rc, stdout, stderr} back.
+Runs in dc-access (where the SSH keys live) and listens on two Unix domain sockets:
 
-Protocol v2 (line-delimited JSON, one connection may carry several requests):
-  run:      {"op": "run", "client": "<name>", "node": "<name>", "command": "<cmd>", "timeout": <sec>}
-            ("op" missing -> run, "client" missing -> "host"; compatible with v1)
+  API socket  (BROKER_API_SOCKET, mounted into the api container): every request except decide/view
+              must carry the bearer token in "auth"; the broker checks it against clients.yml and
+              derives the client name from it. A "client" field is ignored, "host" is never possible.
+  host socket (BROKER_HOST_SOCKET, only visible to root on the host, e.g. broker-test): the client
+              is "host" unless the request names another one (the caller is root anyway).
+
+So a taken-over API container only gets the rights of the tokens that pass through it.
+
+Protocol v3 (line-delimited JSON, one connection may carry several requests):
+  run:      {"op": "run", "auth": "<token>", "node": "<name>", "command": "<cmd>", "timeout": <sec>}
+            (host socket: "client" instead of "auth", default "host"; "op" missing -> run)
   Response: {"rc": <int>, "stdout": "<str>", "stderr": "<str>", "truncated": <bool>,
              "effect": "allow|approve|deny", "rule": <index|null>}
   Errors:   additionally {"error": "<code>"} with an rc sentinel (see below)
@@ -24,8 +30,7 @@ Protocol v2 (line-delimited JSON, one connection may carry several requests):
 
 Which commands are allowed is defined by the policy (BROKER_POLICY, see policy.py).
 Requests, approval and execution: approvals.py.
-The client name is set by the caller on the socket (API: from the bearer token); only root
-on the host and the api container have access to the socket.
+Missing or unknown token on the API socket: error "unauthorized" (rc 77).
 
 The stdout content is an opaque payload (pass-through): the broker does NOT interpret
 it - JSON/XML/text does not matter, the web UI parses it itself. json.dumps without indent
@@ -45,10 +50,13 @@ import threading
 import time
 
 from approvals import Ntfy, Store
+from clients import ClientTokens
 from policy import PolicyError, load_policy, safe_exec
 
 # --- Configuration (overridable via env) -----------------------------------
-SOCKET_PATH = os.environ.get("BROKER_SOCKET", "/run/dc-broker/broker.sock")
+API_SOCKET = os.environ.get("BROKER_API_SOCKET", "/run/dc-broker/api/api.sock")
+HOST_SOCKET = os.environ.get("BROKER_HOST_SOCKET", "/run/dc-broker/host/host.sock")
+CLIENTS_PATH = os.environ.get("BROKER_CLIENTS", "/etc/dc-broker/clients.yml")
 SSH_CONFIG = os.environ.get("BROKER_SSH_CONFIG", "/root/.ssh/config")
 CONNECT_TIMEOUT = int(os.environ.get("BROKER_CONNECT_TIMEOUT", "10"))
 DEFAULT_TIMEOUT = int(os.environ.get("BROKER_DEFAULT_TIMEOUT", "60"))
@@ -224,15 +232,26 @@ def _pending(req, **extra):
             "hash": req.hash, **extra}
 
 
-def handle_request(obj, server):
-    """Validates a parsed request and returns (response_dict, audit_dict|None)."""
+def handle_request(obj, server, via="host"):
+    """Validates a parsed request and returns (response_dict, audit_dict|None).
+
+    via: "api" (API socket: client only from the token in "auth") or "host" (host socket)."""
     if not isinstance(obj, dict):
         return _error(RC_BAD_REQUEST, "bad-request", "request is not an object"), None
 
     op = obj.get("op", "run")
-    client = obj.get("client", "host")
-    if not isinstance(client, str) or not _CLIENT_RE.match(client):
-        return _error(RC_BAD_REQUEST, "bad-request", "field 'client' invalid"), None
+    if via == "api":
+        if op in ("decide", "view"):
+            # authorized by the one-time token of the request, not by a client
+            client = None
+        else:
+            client = server.clients.lookup(obj.get("auth")) if server.clients is not None else None
+            if client is None:
+                return _error(RC_NOT_ALLOWED, "unauthorized", "token missing or unknown"), None
+    else:
+        client = obj.get("client", "host")
+        if not isinstance(client, str) or not _CLIENT_RE.match(client):
+            return _error(RC_BAD_REQUEST, "bad-request", "field 'client' invalid"), None
 
     if op == "policy":
         return {"policy": server.policy.describe(client)}, None
@@ -375,6 +394,7 @@ def handle_request_op(op, obj, client, server):
 
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
+        state, via = self.server.state, self.server.via
         # rfile is line-buffered - one request line per iteration.
         for raw in self.rfile:
             line = raw.strip()
@@ -386,33 +406,33 @@ class Handler(socketserver.StreamRequestHandler):
                 resp = _error(RC_BAD_REQUEST, "bad-request", "invalid JSON")
                 audit = None
             else:
-                resp, audit = handle_request(obj, self.server)
+                resp, audit = handle_request(obj, state, via)
 
             self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
             self.wfile.flush()
 
             if audit:
-                self.server.audit.write(**audit)
+                audit["via"] = via
+                state.audit.write(**audit)
                 if LOG_COMMANDS:
                     cmd = audit["command"]
                     if len(cmd) > LOG_CMD_MAXLEN:
                         cmd = cmd[:LOG_CMD_MAXLEN] + "..."
-                    log.info("client=%s node=%s %s rule=%s rc=%s dur=%sms cmd=%r",
+                    log.info("via=%s client=%s node=%s %s rule=%s rc=%s dur=%sms cmd=%r", via,
                              audit["client"], audit["node"], audit["decision"], audit["rule"],
                              audit.get("rc", "-"), audit.get("dur_ms", "-"), cmd)
 
 
-class Server(socketserver.ThreadingUnixStreamServer):
-    daemon_threads = True
-    allow_reuse_address = True
+class State:
+    """Shared by both sockets: nodes, policy, clients, audit log, request store."""
 
-    def __init__(self, path, handler, known_nodes, node_types, policy, audit, store):
+    def __init__(self, known_nodes, node_types, policy, audit, store, clients):
         self.known_nodes = known_nodes
         self.node_types = node_types
         self.policy = policy
         self.audit = audit
         self.store = store
-        super().__init__(path, handler)
+        self.clients = clients
 
     def reload_policy(self):
         # reload node types as well (new nodes, changed type in node.yml)
@@ -425,6 +445,28 @@ class Server(socketserver.ThreadingUnixStreamServer):
             return
         log.info("SIGHUP: policy %s reloaded (%d rules, default=%s).",
                  POLICY_PATH, len(self.policy.rules), self.policy.default)
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, path, handler, state, via):
+        self.state = state
+        self.via = via
+        super().__init__(path, handler)
+
+
+def _bind(path, state, via, mode):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # remove a stale socket of an earlier instance, otherwise bind fails.
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    server = Server(path, Handler, state, via)
+    os.chmod(path, mode)
+    return server
 
 
 def main():
@@ -441,12 +483,10 @@ def main():
         log.error("policy invalid, broker not starting: %s", e)
         sys.exit(1)
 
-    os.makedirs(os.path.dirname(SOCKET_PATH), exist_ok=True)
-    # remove a stale socket of an earlier instance, otherwise bind fails.
-    try:
-        os.unlink(SOCKET_PATH)
-    except FileNotFoundError:
-        pass
+    if os.path.dirname(API_SOCKET) == os.path.dirname(HOST_SOCKET):
+        log.error("API and host socket must be in different directories (the api container mounts the "
+                  "directory of the API socket), broker not starting")
+        sys.exit(1)
 
     known_nodes = load_known_nodes(SSH_CONFIG)
     node_types = load_node_types(NODES_DIR)
@@ -461,27 +501,36 @@ def main():
     store = Store(run_command, notifier, audit.write, log)
     store.start_reaper()
 
-    server = Server(SOCKET_PATH, Handler, known_nodes, node_types, policy, audit, store)
-    signal.signal(signal.SIGHUP, lambda *_: server.reload_policy())
-    # SIGTERM (docker stop) -> shut down cleanly, remove socket.
-    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
-    # 0666: so the api container can access it with any UID. Exposure stays
-    # low: the directory ${DC_VOL_var}/run is only reachable by root and the api
-    # container.
-    os.chmod(SOCKET_PATH, 0o666)
+    state = State(known_nodes, node_types, policy, audit, store, ClientTokens(CLIENTS_PATH))
+    # API socket 0666: the api container runs with an unprivileged UID; it only sees this directory.
+    # host socket 0600: root on the host only (broker-test).
+    servers = [_bind(API_SOCKET, state, "api", 0o666), _bind(HOST_SOCKET, state, "host", 0o600)]
 
-    log.info("listening on %s (%d known nodes, %d node types, policy %s: %d rules, default=%s)",
-             SOCKET_PATH, len(known_nodes), len(node_types), POLICY_PATH, len(policy.rules), policy.default)
+    stop = threading.Event()
+    signal.signal(signal.SIGHUP, lambda *_: state.reload_policy())
+    # SIGTERM (docker stop) -> shut down cleanly, remove sockets.
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+
+    log.info("listening on %s (api) and %s (host); %d known nodes, %d node types, policy %s: %d rules, "
+             "default=%s, clients %s", API_SOCKET, HOST_SOCKET, len(known_nodes), len(node_types),
+             POLICY_PATH, len(policy.rules), policy.default, CLIENTS_PATH)
+    threads = [threading.Thread(target=srv.serve_forever, daemon=True) for srv in servers]
+    for t in threads:
+        t.start()
     try:
-        server.serve_forever()
+        while not stop.wait(1):
+            pass
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
-        try:
-            os.unlink(SOCKET_PATH)
-        except FileNotFoundError:
-            pass
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+        for path in (API_SOCKET, HOST_SOCKET):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
 
 
 if __name__ == "__main__":

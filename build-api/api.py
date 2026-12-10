@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """dc-access api - HTTP access to the dc-broker for agents (and later the web UI).
 
+The broker checks the bearer token itself (the API passes it on in "auth"); the check here only
+gives an early 401.
+
 Endpoints:
   GET  /help                     agent guide (Markdown), no token
   GET  /policy                   rules that apply to the client (Bearer token)
@@ -31,10 +34,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import yaml
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 LISTEN = os.environ.get("API_LISTEN", "0.0.0.0")
 PORT = int(os.environ.get("API_PORT", "8080"))
-SOCKET_PATH = os.environ.get("BROKER_SOCKET", "/run/dc-broker/broker.sock")
+SOCKET_PATH = os.environ.get("BROKER_SOCKET", "/run/dc-broker/api.sock")
 CLIENTS_PATH = os.environ.get("API_CLIENTS", "/etc/dc-access/clients.yml")
 HELP_PATH = os.environ.get("API_HELP", "/app/HELP.md")
 BASE_URL = os.environ.get("API_BASE_URL", "")
@@ -60,6 +63,7 @@ STATUS = {
     "timeout": 504,
     "ssh-spawn": 502,
     "not-found": 404,
+    "unauthorized": 401,
 }
 
 # result of decide -> HTTP status
@@ -167,6 +171,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(401, {"error": "unauthorized", "message": "unknown token"})
             return None
         self.client = client
+        self.token = hdr[7:].strip()   # passed to the broker, which checks it itself
         return client
 
     def _base_url(self):
@@ -232,7 +237,7 @@ class Handler(BaseHTTPRequestHandler):
             client = self._auth()
             if not client:
                 return
-            resp = self._broker({"op": "policy", "client": client}, 10)
+            resp = self._broker({"op": "policy", "auth": self.token}, 10)
             if resp is None:
                 return
             if "policy" not in resp:
@@ -247,7 +252,7 @@ class Handler(BaseHTTPRequestHandler):
             client = self._auth()
             if not client:
                 return
-            resp = self._broker({"op": "list", "client": client}, 10)
+            resp = self._broker({"op": "list", "auth": self.token}, 10)
             if resp is not None:
                 self._json(200 if "requests" in resp else 500, resp)
             return
@@ -261,7 +266,7 @@ class Handler(BaseHTTPRequestHandler):
                 wait = min(max(float(self._query().get("wait", "0")), 0.0), MAX_WAIT)
             except ValueError:
                 return self._json(400, {"error": "bad-request", "message": "wait must be a number"})
-            resp = self._broker({"op": "get", "client": client, "id": parts[1], "wait": wait}, wait + 15)
+            resp = self._broker({"op": "get", "auth": self.token, "id": parts[1], "wait": wait}, wait + 15)
             if resp is None:
                 return
             if "request" in resp:
@@ -290,7 +295,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "bad-request", "message": "'node' and 'command' (strings) required"})
         if len(command) > MAX_COMMAND:
             return self._json(400, {"error": "bad-request", "message": "command too long"})
-        req = {"op": "run", "client": client, "node": node, "command": command}
+        req = {"op": "run", "auth": self.token, "node": node, "command": command}
         if timeout is not None:
             if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
                 return self._json(400, {"error": "bad-request", "message": "timeout must be a positive number"})
@@ -315,7 +320,7 @@ class Handler(BaseHTTPRequestHandler):
             if st.get("timeout") is not None:
                 c["timeout"] = st.get("timeout")
             clean.append(c)
-        req = {"op": "batch", "client": client, "title": body.get("title"), "steps": clean,
+        req = {"op": "batch", "auth": self.token, "title": body.get("title"), "steps": clean,
                "mode": body.get("mode", "stop"), "parallel": body.get("parallel", 1)}
         resp = self._broker(req, 30)
         if resp is None:

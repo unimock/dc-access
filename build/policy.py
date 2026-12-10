@@ -7,9 +7,11 @@ Policy file (YAML), the first matching rule wins, otherwise `default`:
     approval_timeout: 600       # approval via ntfy: valid this long without a click (s)
     batch_max_steps: 50         # batch request: at most this many steps
     batch_max_parallel: 1       # batch request: at most this many groups (ssh targets) at once
+    groups:                     # optional: client groups, used in rules as "@name"
+      agents: [agent, agent2]
     rules:
       - effect: allow           # allow | approve | deny
-        clients: [agent]        # optional, default ["*"]
+        clients: ["@agents", ops]   # optional, default ["*"]; names, "@group" or "*"
         nodes: ["*"]            # optional, default ["*"]
         node_types: [dcc]       # optional, default ["*"]: type from <nodes>/<node>/node.yml
         commands:
@@ -29,6 +31,9 @@ Matching (security-relevant):
     What gets executed is the reassembled " ".join(tokens).
   - `node_types` without "*": the rule applies only to nodes whose type is known and
     listed (unknown type -> rule does not match, fail-closed).
+  - Client groups (`groups:`) are expanded when the policy is loaded. A rule referring to an unknown
+    group, an empty group, an invalid member name or `host` as a group member makes the policy
+    invalid (fail-closed). `/policy` never shows group members.
   - `"*"` as the whole command matches everything. With `allow` it is only permitted if
     `clients` is given explicitly (without "*") - the original command is then executed.
 
@@ -44,7 +49,7 @@ SAFE_COMMAND_RE = re.compile(r"[A-Za-z0-9._:/=@+ -]+")
 PARAM_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
 
-_TOP_KEYS = {"default", "approval_timeout", "batch_max_steps", "batch_max_parallel", "rules"}
+_TOP_KEYS = {"default", "approval_timeout", "batch_max_steps", "batch_max_parallel", "groups", "rules"}
 _RULE_KEYS = {"effect", "clients", "nodes", "node_types", "commands", "params", "comment"}
 
 
@@ -121,7 +126,7 @@ class _Template:
 
 
 class _Rule:
-    def __init__(self, index, raw):
+    def __init__(self, index, raw, groups=None):
         if not isinstance(raw, dict):
             raise PolicyError(f"Rule {index}: not a mapping")
         unknown = set(raw) - _RULE_KEYS
@@ -131,7 +136,7 @@ class _Rule:
         self.effect = raw.get("effect")
         if self.effect not in EFFECTS:
             raise PolicyError(f"Rule {index}: effect must be one of {EFFECTS}")
-        self.clients = _name_list(raw.get("clients", ["*"]), f"Rule {index}: clients")
+        self.clients = _client_list(raw.get("clients", ["*"]), f"Rule {index}: clients", groups or {})
         self.nodes = _name_list(raw.get("nodes", ["*"]), f"Rule {index}: nodes")
         self.node_types = _name_list(raw.get("node_types", ["*"]), f"Rule {index}: node_types")
 
@@ -173,6 +178,46 @@ class _Rule:
         return d
 
 
+def _client_list(value, what, groups):
+    """clients of a rule: names, "*" or "@group" (expanded). Returns the expanded list."""
+    if not isinstance(value, list) or not value:
+        raise PolicyError(f"{what} must be a non-empty list")
+    out = []
+    for v in value:
+        if isinstance(v, str) and v.startswith("@"):
+            name = v[1:]
+            if name not in groups:
+                raise PolicyError(f"{what}: unknown group {v!r}")
+            out.extend(m for m in groups[name] if m not in out)
+        elif isinstance(v, str) and (v == "*" or NAME_RE.fullmatch(v)):
+            if v not in out:
+                out.append(v)
+        else:
+            raise PolicyError(f"{what}: invalid entry {v!r}")
+    return out
+
+
+def _groups(raw):
+    """groups: {name: [client, ...]} -> validated dict."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise PolicyError("groups must be a mapping")
+    groups = {}
+    for name, members in raw.items():
+        if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+            raise PolicyError(f"groups: invalid group name {name!r}")
+        if not isinstance(members, list) or not members:
+            raise PolicyError(f"groups: {name} must be a non-empty list")
+        for m in members:
+            if not isinstance(m, str) or not NAME_RE.fullmatch(m):
+                raise PolicyError(f"groups: {name}: invalid member {m!r}")
+            if m == "host":
+                raise PolicyError(f"groups: {name}: 'host' cannot be a group member")
+        groups[name] = list(dict.fromkeys(members))
+    return groups
+
+
 def _name_list(value, what):
     if not isinstance(value, list) or not value:
         raise PolicyError(f"{what} must be a non-empty list")
@@ -207,7 +252,8 @@ class Policy:
         rules = raw.get("rules", [])
         if not isinstance(rules, list):
             raise PolicyError("rules must be a list")
-        self.rules = [_Rule(i, r) for i, r in enumerate(rules)]
+        self.groups = _groups(raw.get("groups"))
+        self.rules = [_Rule(i, r, self.groups) for i, r in enumerate(rules)]
 
     def decide(self, client, node, command, node_type=None):
         """Returns (effect, rule_index|None, exec_command|None).

@@ -2,7 +2,7 @@
 """broker-test - console client for the dc-broker, run directly on the HOST.
 
 Talks to the broker socket directly via the host path of the dc app
-(${DC_VOL_var}/run/broker.sock = /Volumes/Apps/dc-access/var/run/broker.sock),
+(${DC_VOL_var}/host/host.sock = /Volumes/Apps/dc-access/var/host/host.sock, root only),
 can be overridden via --socket or $BROKER_SOCKET. Identifies as client `host`
 (policy rules with clients: [host]).
 
@@ -34,7 +34,7 @@ import socket
 import sys
 import time
 
-DEFAULT_SOCKET = "/Volumes/Apps/dc-access/var/run/broker.sock"
+DEFAULT_SOCKET = "/Volumes/Apps/dc-access/var/host/host.sock"
 
 
 def resolve_socket():

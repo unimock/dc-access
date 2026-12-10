@@ -59,6 +59,7 @@ With raw HTTP: `POST /run` returns `200` with the result or `202` with a request
 | `build/broker.py` | broker on a Unix socket: request handling, ssh execution, audit log |
 | `build/policy.py` | policy engine (loading, validation, matching) |
 | `build/approvals.py` | requests, approval via ntfy, batch execution |
+| `build/clients.py` | API tokens: the broker derives the client name from the bearer token |
 | `build/ssh-config-gen.py`, `build/entrypoint-ssh.sh` | ssh config from `node.yml`, container start |
 | `build-api/api.py`, `build-api/HELP.md` | HTTP API (no keys) and the agent guide served at `/help` |
 | `dc-run`, `broker-test` | clients: HTTP API resp. socket on the manager |
@@ -95,6 +96,9 @@ link from the push (read the topic as the subscriber user). Never test against r
   was shown in the push.
 * Steps for the same ssh target (group) **never run in parallel**; `parallel` only applies across groups.
 * The API container gets no SSH keys and no node access; the broker gets no network listener.
+* The broker never trusts a client name from the API socket: there the client comes only from the bearer token,
+  checked by the broker against `clients.yml`. `host` exists only on the host socket, whose directory is never
+  mounted into the `api` container. The `api` container never runs as root.
 * Command output is never written to the audit log.
 
 ### Conventions
