@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import yaml
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 LISTEN = os.environ.get("API_LISTEN", "0.0.0.0")
 PORT = int(os.environ.get("API_PORT", "8080"))
 SOCKET_PATH = os.environ.get("BROKER_SOCKET", "/run/dc-broker/broker.sock")

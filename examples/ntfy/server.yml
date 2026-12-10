@@ -1,5 +1,5 @@
 # ntfy server -> ${DC_VOL_cfg}/server.yml (in the container: /etc/ntfy/server.yml)
-base-url: "http://ntfy.example.intra"
+base-url: "http://ntfy.example.intra"     # https://… when served via https
 listen-http: ":80"
 behind-proxy: true
 

@@ -20,7 +20,8 @@ services:
       start_period: 20s
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.${DC_ENV_NAME}.entrypoints=http"
+      - "traefik.http.routers.${DC_ENV_NAME}.entrypoints=${DC_ENV_TRAEFIK_ENTRYPOINT:-http}"
+      - "traefik.http.routers.${DC_ENV_NAME}.tls=${DC_ENV_TRAEFIK_TLS:-false}"
       - "traefik.http.routers.${DC_ENV_NAME}.rule=Host(`${DC_ENV_TRAEFIK_URL}`)"
       - "traefik.http.services.${DC_ENV_NAME}.loadbalancer.server.port=${DC_ENV_TRAEFIK_PORT}"
       - "traefik.docker.network=${DC_ENV_TRAEFIK_NET}"

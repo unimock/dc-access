@@ -13,8 +13,9 @@ this on stderr and waits (long poll) until the user approves/denies in the ntfy 
 or the approval timeout expires. Batch request (--batch): one line per step `<node> <command...>`,
 empty lines and lines starting with # are ignored; one push notification for all steps.
 
-Configuration: DC_ACCESS_URL and DC_ACCESS_TOKEN from the environment, otherwise from
-~/.config/dc-access.env (lines KEY=VALUE, chmod 600; lives outside any repo).
+Configuration: DC_ACCESS_URL and DC_ACCESS_TOKEN from the environment, otherwise from the file
+$DC_ACCESS_ENV (default ~/.config/dc-access.env; lines KEY=VALUE, chmod 600, outside any repo).
+A warning is printed if the file is readable by group or others.
 
 Exit code: rc of the command on the node; on denial (policy, user, approval timeout) 77, token error 3,
 API not reachable 69, other API errors 1. --batch/--wait: 0 only if all steps are ok.
@@ -28,11 +29,18 @@ import time
 import urllib.error
 import urllib.request
 
-ENV_FILE = os.path.expanduser("~/.config/dc-access.env")
+ENV_FILE = os.path.expanduser(os.environ.get("DC_ACCESS_ENV") or "~/.config/dc-access.env")
 
 
 def load_config():
     cfg = {}
+    try:
+        mode = os.stat(ENV_FILE).st_mode
+        if mode & 0o077:
+            sys.stderr.write(f"dc-run: warning: {ENV_FILE} is accessible by group/others "
+                             f"(mode {mode & 0o777:o}), use chmod 600\n")
+    except OSError:
+        pass
     try:
         with open(ENV_FILE, "r", encoding="utf-8") as fh:
             for line in fh:

@@ -9,8 +9,8 @@ There are two roles. Read the part that fits your task.
 ## Part 1: using the API
 
 You talk to the HTTP API with a bearer token (client name, e.g. `agent`). The easiest way is the client script
-[`dc-run`](dc-run); it reads `DC_ACCESS_URL` and `DC_ACCESS_TOKEN` from the environment or from
-`~/.config/dc-access.env`.
+[`dc-run`](dc-run); it reads `DC_ACCESS_URL` and `DC_ACCESS_TOKEN` from the environment or from the file
+`$DC_ACCESS_ENV` (default `~/.config/dc-access.env`).
 
 ### Ground rules
 

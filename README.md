@@ -24,7 +24,10 @@ Approvals (`approve`) go through a dedicated [ntfy](https://ntfy.sh) server, see
 
 - `/root/dc/nodes` with one subdirectory per node containing its `node.yml` (mounted read-only).
 - Nodes reached through WireGuard: the tunnels must exist in the host namespace (the broker uses host networking).
-- Traefik on the manager (network `traefik_default`, entrypoint `http`), DNS `dc-access.example.intra` → manager.
+- Traefik on the manager (network `traefik_default`), DNS `dc-access.example.intra` → manager. Entrypoint, scheme and
+  TLS come from `.env`: `DC_ENV_TRAEFIK_ENTRYPOINT` (default `http`), `DC_ENV_TRAEFIK_SCHEME` (`http`/`https`, used for
+  the API URL and the approval links), `DC_ENV_TRAEFIK_TLS` (`true` only if the router must enable TLS itself;
+  not needed when TLS is configured on the entrypoint).
 
 ## Setup on the manager
 
@@ -142,7 +145,8 @@ groups per ssh target: sequential within a group, up to `parallel` groups at the
 (`batch_max_parallel`). `mode: stop` aborts everything on the first error; `continue` skips only the rest of the
 group. The approval is bound by hash to the list, `mode` and `parallel`.
 
-For now **http** only (access from the home network or via WireGuard); https will follow.
+http by default; for https set `DC_ENV_TRAEFIK_ENTRYPOINT`, `DC_ENV_TRAEFIK_SCHEME=https` (and if needed
+`DC_ENV_TRAEFIK_TLS=true`) in `.env`, see [Requirements](#requirements).
 
 ### `dc-run` (client script)
 
@@ -156,7 +160,8 @@ For now **http** only (access from the home network or via WireGuard); https wil
 ./dc-run --wait <id>                                    # wait for a request (after Ctrl-C)
 ```
 
-Reads `DC_ACCESS_URL`/`DC_ACCESS_TOKEN` from the environment, otherwise from `~/.config/dc-access.env`.
+Reads `DC_ACCESS_URL`/`DC_ACCESS_TOKEN` from the environment, otherwise from the file `$DC_ACCESS_ENV`
+(default `~/.config/dc-access.env`, `chmod 600`; warns if group or others can read it).
 Exit codes: rc of the command, `77` denied (policy, user or approval timeout), `3` token error, `69` API not
 reachable, `1` otherwise; `--batch`/`--wait`: `0` only if all steps are ok.
 Options go **before** the node.
@@ -243,10 +248,10 @@ reports the summary per node.
 - **Policy fails closed:** invalid policy → the broker does not start; shell special characters can never be `allow`;
   `*` with `allow` only with explicitly named clients.
 - **Limits:**
-  - For now the API speaks **http** only. Bearer token, ntfy login and the approval links (token in the URL) travel
+  - With the default **http**, bearer token, ntfy login and the approval links (token in the URL) travel
     through the network in plaintext. Anyone who can read or intercept traffic on the network (e.g. a compromised
-    device in the same LAN) can use them to trigger approvals. So operate only in a trusted network
-    or via WireGuard, better behind TLS (Traefik with a certificate).
+    device in the same LAN) can use them to trigger approvals. Use https (see [Requirements](#requirements)) for
+    dc-access and ntfy, or operate only in a trusted network.
   - The broker container is privileged (`network_mode: host`, `SYS_ADMIN`, `/dev/fuse` for sshfs) and holds all
     SSH keys. Whoever takes over the broker reaches all nodes.
   - The client `host` (direct socket on the manager) may do anything except `deny` – intended for the admin.

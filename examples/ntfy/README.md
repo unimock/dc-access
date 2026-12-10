@@ -54,6 +54,12 @@ Without login nobody can read or write (`auth-default-access: deny-all`; verifie
    `read -rs T && curl -s -H "Authorization: Bearer $T" -H "Title: Test" -d "Push ok" http://ntfy.example.intra/dc-access; unset T`
 6. With dc-access connected: `./broker-test --client agent node1 uptime` → push with Approve/Deny/Details.
 
+## https
+
+To serve ntfy via https: in `.env` set `DC_ENV_TRAEFIK_ENTRYPOINT` (e.g. `https`) and, only if the router must enable
+TLS itself, `DC_ENV_TRAEFIK_TLS=true`; set `base-url` in `server.yml` to `https://…`; use `https://…` in the app and in
+`NTFY_URL` of dc-access.
+
 ## Connect dc-access
 
 In the `.env` of dc-access (below `#dc-end`, `chmod 600`):
