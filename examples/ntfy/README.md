@@ -6,17 +6,21 @@ reaches it via WireGuard.
 
 | File | Target on the manager |
 |---|---|
-| `docker-compose.yml`, `dc-app.yml`, `.env.example` | App directory `~/dc/apps/<group>/ntfy/` (`.env.example` → `.env`) |
+| `docker-compose.yml`, `dc-app.yml.example`, `.env.example` | App directory `~/dc/apps/<group>/ntfy/` (`dc-app.yml.example` → `dc-app.yml`, `.env.example` → `.env`) |
 | `server.yml` | `/Volumes/Apps/ntfy/cfg/server.yml` |
 
 Image `binwiederhier/ntfy:v2.38.4` (tested 2026-12-10), updates via `dc image update`.
+
+The example ships as `dc-app.yml.example`, not `dc-app.yml`: otherwise dc would find it inside the dc-access app
+directory and list it as a second, nameless app.
 
 ## Setup on the manager
 
 ```bash
 # 1. create the app
 mkdir -p ~/dc/apps/<group>/ntfy && cd ~/dc/apps/<group>/ntfy
-cp <dc-access>/examples/ntfy/{docker-compose.yml,dc-app.yml} .
+cp <dc-access>/examples/ntfy/docker-compose.yml .
+cp <dc-access>/examples/ntfy/dc-app.yml.example dc-app.yml
 cp <dc-access>/examples/ntfy/.env.example .env
 mkdir -p /Volumes/Apps/ntfy/cfg /Volumes/Apps/ntfy/var
 cp <dc-access>/examples/ntfy/server.yml /Volumes/Apps/ntfy/cfg/server.yml
