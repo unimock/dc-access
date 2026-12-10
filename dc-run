@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""dc-run - client for the dc-access API (for agents and humans).
+
+Usage:
+    dc-run [--timeout N] [--raw] <node> <command...>
+    dc-run --batch FILE [--title T] [--mode stop|continue] [--parallel N] [--timeout N]
+    dc-run --wait ID         # wait for an existing request (e.g. after Ctrl-C)
+    dc-run --policy          # rules that apply to me
+    dc-run --help-api        # API guide (Markdown)
+
+If a command needs approval (approve), the API creates a request (HTTP 202): dc-run reports
+this on stderr and waits (long poll) until the user approves/denies in the ntfy push notification
+or the approval timeout expires. Batch request (--batch): one line per step `<node> <command...>`,
+empty lines and lines starting with # are ignored; one push notification for all steps.
+
+Configuration: DC_ACCESS_URL and DC_ACCESS_TOKEN from the environment, otherwise from
+~/.config/dc-access.env (lines KEY=VALUE, chmod 600; lives outside any repo).
+
+Exit code: rc of the command on the node; on denial (policy, user, approval timeout) 77, token error 3,
+API not reachable 69, other API errors 1. --batch/--wait: 0 only if all steps are ok.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ENV_FILE = os.path.expanduser("~/.config/dc-access.env")
+
+
+def load_config():
+    cfg = {}
+    try:
+        with open(ENV_FILE, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                cfg[key.strip()] = val.strip().strip('"').strip("'")
+    except FileNotFoundError:
+        pass
+    url = os.environ.get("DC_ACCESS_URL") or cfg.get("DC_ACCESS_URL")
+    token = os.environ.get("DC_ACCESS_TOKEN") or cfg.get("DC_ACCESS_TOKEN")
+    if not url:
+        sys.exit(f"dc-run: DC_ACCESS_URL missing (environment or {ENV_FILE})")
+    return url.rstrip("/"), token
+
+
+def call(method, url, token=None, body=None, timeout=60):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, OSError) as e:
+        sys.stderr.write(f"dc-run: API {url} not reachable: {e}\n")
+        sys.exit(69)
+
+
+def wait_request(url, token, rid, raw=False):
+    """Long poll on GET /requests/<id> until it ends. Returns the request dict (or None)."""
+    last = None
+    while True:
+        try:
+            status, text = call("GET", f"{url}/requests/{rid}?wait=60", token, timeout=90)
+        except KeyboardInterrupt:
+            sys.stderr.write(f"\ndc-run: interrupted, request continues: dc-run --wait {rid}\n")
+            sys.exit(130)
+        try:
+            req = json.loads(text)
+        except json.JSONDecodeError:
+            sys.stderr.write(f"dc-run: HTTP {status}, no JSON response\n")
+            return None
+        if status != 200:
+            sys.stderr.write(f"dc-run: HTTP {status}: {req.get('error')} {req.get('message', '')}\n")
+            return None
+        st = req.get("status")
+        if st != last and not raw:
+            if st == "running":
+                sys.stderr.write(f"dc-run: {req.get('decision') or ''} – running ({req.get('count')} step(s))\n")
+            last = st
+        if st not in ("pending", "running"):
+            return req
+        time.sleep(0.2)
+
+
+def print_batch(req):
+    print(f"# {req.get('title')}: {req.get('status')} ({req.get('decision')}), "
+          f"mode {req.get('mode')}, parallel {req.get('parallel')}")
+    for s in req.get("steps", []):
+        rc = "-" if s.get("rc") is None else s["rc"]
+        dur = "" if s.get("dur_ms") is None else f" {s['dur_ms'] / 1000:.1f}s"
+        print(f"  [{s.get('status'):7}] {s.get('node')}: {s.get('exec')}  rc={rc}{dur}")
+        if s.get("status") == "failed":
+            err = (s.get("stderr") or s.get("error") or "").strip().splitlines()[-5:]
+            for line in err:
+                print(f"            | {line}")
+    if req.get("summary"):
+        print("# " + ", ".join(req["summary"]))
+
+
+def finish_request(req, raw):
+    """Output and exit code for a finished request."""
+    if req is None:
+        return 1
+    if raw:
+        print(json.dumps(req, ensure_ascii=False))
+    st = req.get("status")
+    if req.get("kind") == "batch":
+        if not raw:
+            print_batch(req)
+        return 0 if st == "done" else (77 if st in ("denied", "expired") else 1)
+    if st in ("denied", "expired"):
+        if not raw:
+            sys.stderr.write(f"dc-run: request {req.get('id')} {'denied' if st == 'denied' else 'expired'}\n")
+        return 77
+    if not raw:
+        sys.stdout.write(req.get("stdout") or "")
+        err = req.get("stderr") or ""
+        sys.stderr.write(err if not err or err.endswith("\n") else err + "\n")
+        if req.get("error"):
+            sys.stderr.write(f"dc-run: error={req['error']}\n")
+    rc = req.get("rc", 1)
+    return rc if isinstance(rc, int) and 0 <= rc <= 255 else 1
+
+
+def read_steps(path, timeout):
+    steps = []
+    with (sys.stdin if path == "-" else open(path, "r", encoding="utf-8")) as fh:
+        for n, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                sys.exit(f"dc-run: {path}:{n}: expected '<node> <command...>'")
+            st = {"node": parts[0], "command": parts[1]}
+            if timeout is not None:
+                st["timeout"] = timeout
+            steps.append(st)
+    if not steps:
+        sys.exit(f"dc-run: {path}: no steps")
+    return steps
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="dc-run", description="Client for the dc-access API.",
+                                usage="%(prog)s [--timeout N] [--raw] <node> <command...> | --batch FILE [...] | --wait ID | --policy | --help-api")
+    p.add_argument("--timeout", type=int, default=None, help="command timeout in seconds (max. 300)")
+    p.add_argument("--raw", action="store_true", help="print the response JSON as is")
+    p.add_argument("--policy", action="store_true", help="show the rules that apply")
+    p.add_argument("--help-api", action="store_true", help="show the API guide")
+    p.add_argument("--batch", metavar="FILE", help="batch request: one line per step '<node> <command>' (- = stdin)")
+    p.add_argument("--title", default=None, help="title of the batch request (shown in the push notification)")
+    p.add_argument("--mode", choices=("stop", "continue"), default="stop", help="batch request: stop or continue on error")
+    p.add_argument("--parallel", type=int, default=1, help="batch request: groups (ssh targets) run concurrently")
+    p.add_argument("--wait", metavar="ID", help="wait for an existing request")
+    p.add_argument("node", nargs="?")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    args = p.parse_args(argv)
+
+    url, token = load_config()
+
+    if args.help_api:
+        status, text = call("GET", f"{url}/help")
+        print(text, end="")
+        return 0 if status == 200 else 1
+
+    if not token:
+        sys.exit(f"dc-run: DC_ACCESS_TOKEN missing (environment or {ENV_FILE})")
+
+    if args.policy:
+        status, text = call("GET", f"{url}/policy", token)
+        try:
+            print(json.dumps(json.loads(text), indent=2, ensure_ascii=False))
+        except json.JSONDecodeError:
+            print(text)
+        return 0 if status == 200 else (3 if status == 401 else 1)
+
+    if args.wait:
+        return finish_request(wait_request(url, token, args.wait, args.raw), args.raw)
+
+    if args.batch:
+        steps = read_steps(args.batch, args.timeout)
+        body = {"title": args.title or os.path.basename(args.batch), "steps": steps,
+                "mode": args.mode, "parallel": args.parallel}
+        status, text = call("POST", f"{url}/batch", token, body, timeout=60)
+        try:
+            resp = json.loads(text)
+        except json.JSONDecodeError:
+            sys.stderr.write(f"dc-run: HTTP {status}, no JSON response:\n{text}\n")
+            return 1
+        if status == 401:
+            sys.stderr.write(f"dc-run: {resp.get('message', 'unauthorized')}\n")
+            return 3
+        if status != 202:
+            sys.stderr.write(f"dc-run: HTTP {status} error={resp.get('error')}: {resp.get('stderr') or resp.get('message', '')}\n")
+            return 77 if resp.get("error") in ("not-allowed", "approval-unavailable") else 1
+        if resp.get("status") == "pending":
+            sys.stderr.write(f"dc-run: batch request {resp['id']} ({len(steps)} steps) waiting for approval "
+                             f"until {resp.get('expires')}, hash {str(resp.get('hash'))[:12]}\n")
+        return finish_request(wait_request(url, token, resp["id"], args.raw), args.raw)
+
+    if not args.node or not args.command:
+        p.error("specify node and command (or --batch / --wait / --policy / --help-api)")
+
+    body = {"node": args.node, "command": " ".join(args.command)}
+    if args.timeout is not None:
+        body["timeout"] = args.timeout
+    status, text = call("POST", f"{url}/run", token, body, timeout=(args.timeout or 60) + 60)
+
+    try:
+        resp = json.loads(text)
+    except json.JSONDecodeError:
+        sys.stderr.write(f"dc-run: HTTP {status}, no JSON response:\n{text}\n")
+        return 1
+    if status == 202 and resp.get("status") == "pending":
+        sys.stderr.write(f"dc-run: approval required – request {resp['id']} waiting until {resp.get('expires')} "
+                         f"(push notification to the user)\n")
+        return finish_request(wait_request(url, token, resp["id"], args.raw), args.raw)
+    if args.raw:
+        print(text, end="" if text.endswith("\n") else "\n")
+    if status == 401:
+        if not args.raw:
+            sys.stderr.write(f"dc-run: {resp.get('message', 'unauthorized')}\n")
+        return 3
+    if "rc" not in resp:
+        if not args.raw:
+            sys.stderr.write(f"dc-run: HTTP {status}: {resp.get('error')} {resp.get('message', '')}\n")
+        return 1
+    if not args.raw:
+        sys.stdout.write(resp.get("stdout") or "")
+        err = resp.get("stderr") or ""
+        sys.stderr.write(err if not err or err.endswith("\n") else err + "\n")
+        if resp.get("error"):
+            sys.stderr.write(f"dc-run: HTTP {status} error={resp['error']} effect={resp.get('effect')} "
+                             f"rule={resp.get('rule')}\n")
+        if resp.get("truncated"):
+            sys.stderr.write("dc-run: output truncated\n")
+    rc = resp.get("rc", 1)
+    return rc if isinstance(rc, int) and 0 <= rc <= 255 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

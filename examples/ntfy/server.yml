@@ -1,0 +1,17 @@
+# ntfy server -> ${DC_VOL_cfg}/server.yml (in the container: /etc/ntfy/server.yml)
+base-url: "http://ntfy.example.intra"
+listen-http: ":80"
+behind-proxy: true
+
+cache-file: "/var/lib/ntfy/cache.db"
+cache-duration: "24h"
+
+# Access only with login: nobody reads or writes without user/token
+auth-file: "/var/lib/ntfy/user.db"
+auth-default-access: "deny-all"
+
+# no attachments, no web publishing from outside needed
+attachment-cache-dir: ""
+enable-signup: false
+enable-login: true
+web-root: "/"

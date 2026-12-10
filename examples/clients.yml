@@ -1,0 +1,8 @@
+# API clients -> ${DC_VOL_cfg}/clients.yml (chmod 644; contains only hashes, reloaded on change)
+# Create token:    openssl rand -hex 32
+# Hash:            printf %s '<token>' | sha256sum
+# The plaintext token is kept only by the client (e.g. ~/.config/dc-access.env), never here.
+# The name "host" is reserved (direct socket access on the manager).
+clients:
+  - name: agent
+    sha256: <sha256-des-tokens>

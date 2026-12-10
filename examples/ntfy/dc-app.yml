@@ -1,0 +1,17 @@
+version: "1"
+app:
+  desc: ntfy push server (dc-access approvals, notifications)
+  overrule_compose_name:
+  ignore_volume_check: false
+  main_service: ntfy
+  login_user:
+  run_level: 5
+  backup: pause           # back up user.db (sqlite) consistently
+  group:
+  control:
+    type: compose
+    file: docker-compose.yml
+  home:
+    - type: default
+      state: active
+      node: .

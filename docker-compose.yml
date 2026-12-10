@@ -1,0 +1,61 @@
+# dc app dc-access: SSH client + command broker (service broker) and HTTP API (service api).
+# Images are built on the manager (`docker compose build`), fixed tags.
+services:
+  # The only place holding the SSH keys. Commands only via the Unix socket, decided
+  # by policy. Uses the WireGuard tunnels in the host namespace (they must exist before the broker starts).
+  broker:
+    build: ./build
+    image: dc-access:0.4.0
+    restart: unless-stopped
+    container_name: ${DC_ENV_NAME}
+    network_mode: host
+    cap_add:
+      - SYS_ADMIN          # sshfs (FUSE)
+    devices:
+      - /dev/fuse
+    environment:
+      - TZ=Europe/Berlin
+      - NODES_DIR=/root/dc/nodes
+      # approval via ntfy (separate dc app ntfy); if one is missing, approve is rejected
+      - NTFY_URL=${NTFY_URL:-}
+      - NTFY_TOPIC=${NTFY_TOPIC:-}
+      - NTFY_TOKEN=${NTFY_TOKEN:-}
+      - APPROVAL_BASE_URL=http://${DC_ENV_TRAEFIK_URL}
+    volumes:
+      # node directory with keys: outside ${DC_VOL_*} -> only a hint (💡) in "dc config check".
+      - /root/dc/nodes:/root/dc/nodes:ro
+      - ${DC_VOL_var}/run:/run/dc-broker
+      # directory instead of a single file: sed -i/editors replace the file (new inode),
+      # a file bind mount would then keep seeing the old version.
+      - ${DC_VOL_cfg}:/etc/dc-broker:ro
+      - ${DC_VOL_logs}:/var/log/dc-broker
+
+  # HTTP API without keys: bearer token -> client name, forwarded to the broker socket.
+  api:
+    build: ./build-api
+    image: dc-access-api:0.4.0
+    restart: unless-stopped
+    container_name: ${DC_ENV_NAME}-api
+    hostname: ${DC_ENV_NAME}-api
+    depends_on:
+      - broker
+    environment:
+      - TZ=Europe/Berlin
+      - API_BASE_URL=http://${DC_ENV_TRAEFIK_URL}
+    volumes:
+      - ${DC_VOL_var}/run:/run/dc-broker
+      - ${DC_VOL_cfg}:/etc/dc-access:ro    # directory (see above), clients.yml is used
+    labels:
+      # http only for now (entrypoint "http"), https will follow with the home CA
+      - "traefik.enable=true"
+      - "traefik.http.routers.${DC_ENV_NAME}.entrypoints=http"
+      - "traefik.http.routers.${DC_ENV_NAME}.rule=Host(`${DC_ENV_TRAEFIK_URL}`)"
+      - "traefik.http.services.${DC_ENV_NAME}.loadbalancer.server.port=${DC_ENV_TRAEFIK_PORT}"
+      - "traefik.docker.network=${DC_ENV_TRAEFIK_NET}"
+    networks:
+      - traefik
+
+networks:
+  traefik:
+    name: ${DC_ENV_TRAEFIK_NET}
+    external: true

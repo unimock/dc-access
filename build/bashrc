@@ -1,0 +1,7 @@
+# ~/.bashrc: executed by bash(1) for non-login shells.
+
+# Fixed prompt "hostname" dc-access instead of the real host hostname (\h)
+# inherited via `network_mode: host`. Sourced both on `ssh` login (via ~/.profile)
+# and on `docker exec -it dc-access bash`, and overrides the PS1 set in
+# /etc/bash.bashrc - without changing the hostname itself.
+PS1='${debian_chroot:+($debian_chroot)}\u@dc-access:\w\$ '

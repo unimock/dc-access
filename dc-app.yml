@@ -1,0 +1,25 @@
+version: "1"
+app:
+  desc: SSH command broker with policy and HTTP API for agents
+
+  overrule_compose_name:
+
+  # volume check on: dc creates cfg/var/logs itself; the bind mount /root/dc/nodes (SSH keys)
+  # is outside ${DC_VOL_*} and only shows up as a hint (💡) in "dc config check".
+  ignore_volume_check: false
+
+  main_service: broker
+  login_user:
+  run_level: 5
+  backup: none
+  group:
+  control:
+    type: compose
+    file: docker-compose.yml
+  # own image, built locally on the manager: visible in "dc ls images" (without remote list ⬜ unmanaged)
+  image_list:
+    disabled: false
+  home:
+    - type: default
+      state: active
+      node: .

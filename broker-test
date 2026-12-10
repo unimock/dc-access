@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""broker-test - console client for the dc-broker, run directly on the HOST.
+
+Talks to the broker socket directly via the host path of the dc app
+(${DC_VOL_var}/run/broker.sock = /Volumes/Apps/dc-access/var/run/broker.sock),
+can be overridden via --socket or $BROKER_SOCKET. Identifies as client `host`
+(policy rules with clients: [host]).
+
+Usage:
+    ./broker-test [--timeout N] [--raw] [--socket PATH] <node> <command...>
+    ./broker-test [--client NAME] --policy      # show the rules that apply
+    ./broker-test --client agent --batch FILE [--title T] [--mode stop|continue] [--parallel N]
+                                                # batch request (lines '<node> <command>')
+    ./broker-test --list                        # all requests (client host sees all)
+
+If a command needs approval (e.g. --client agent), broker-test waits for the decision
+in the ntfy push notification and then shows the result.
+
+Examples:
+    ./broker-test manager dc ls apps --json
+    ./broker-test --timeout 5 manager uptime
+    ./broker-test --raw manager dc ls apps --json      # envelope as is
+
+Note: options go BEFORE the node - everything after it is the command (so that
+flags like --json are passed through to the node cleanly). Access to the
+socket path under /var/lib/docker usually requires root (or docker permissions
+for resolving the path).
+"""
+
+import argparse
+import json
+import os
+import socket
+import sys
+import time
+
+DEFAULT_SOCKET = "/Volumes/Apps/dc-access/var/run/broker.sock"
+
+
+def resolve_socket():
+    """Host path of the broker socket: $BROKER_SOCKET > fixed path of the dc app."""
+    return os.environ.get("BROKER_SOCKET") or DEFAULT_SOCKET
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog="broker-test",
+        description="Host client for the dc-broker.",
+        usage="%(prog)s [--timeout N] [--raw] [--socket PATH] [--client NAME] <node> <command...> | --policy",
+    )
+    p.add_argument("--timeout", type=int, default=None, help="command timeout in seconds")
+    p.add_argument("--raw", action="store_true", help="print the envelope as is")
+    p.add_argument("--socket", default=None, help=f"socket path (default: {DEFAULT_SOCKET})")
+    p.add_argument("--client", default="host", help="client name towards the policy (default: host)")
+    p.add_argument("--policy", action="store_true", help="show the rules that apply to the client")
+    p.add_argument("--batch", metavar="FILE", help="batch request from a file ('<node> <command>' per line)")
+    p.add_argument("--title", default=None, help="title of the batch request")
+    p.add_argument("--mode", choices=("stop", "continue"), default="stop")
+    p.add_argument("--parallel", type=int, default=1)
+    p.add_argument("--list", action="store_true", help="list requests")
+    p.add_argument("node", nargs="?", help="target node (must be known in the ssh config)")
+    p.add_argument("command", nargs=argparse.REMAINDER, help="command to execute")
+    args = p.parse_args(argv)
+    if not (args.policy or args.batch or args.list) and (not args.node or not args.command):
+        p.error("specify node and command (or --policy / --batch / --list)")
+    return args
+
+
+def send_request(sock_path, req):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(sock_path)
+    except OSError as e:
+        sys.stderr.write(f"broker-test: cannot reach socket {sock_path}: {e}\n")
+        sys.stderr.write("  Is dc-access (service broker) running? Try running as root or "
+                         "set --socket.\n")
+        sys.exit(3)
+    with s:
+        s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    line = buf.split(b"\n", 1)[0]
+    if not line:
+        sys.stderr.write("broker-test: empty response from the broker\n")
+        sys.exit(3)
+    return line.decode("utf-8")
+
+
+def wait_for(sock_path, client, rid):
+    """Waits via op get (long poll) for a request to end, returns the request dict."""
+    last = None
+    while True:
+        resp = json.loads(send_request(sock_path, {"op": "get", "client": client, "id": rid, "wait": 60}))
+        req = resp.get("request")
+        if req is None:
+            sys.stderr.write(f"broker-test: {resp}\n")
+            sys.exit(3)
+        if req["status"] != last:
+            print(f"# request {rid}: {req['status']}" + (f" ({req.get('decision')})" if req.get("decision") else ""))
+            last = req["status"]
+        if req["status"] not in ("pending", "running"):
+            return req
+        time.sleep(0.2)
+
+
+def print_steps(req):
+    for st in req.get("steps", []):
+        print(f"  [{st['status']:7}] {st['node']}: {st['exec']}  rc={st.get('rc')}")
+        out = (st.get("stdout") or "").strip()
+        err = (st.get("stderr") or "").strip()
+        for line in out.splitlines()[-5:]:
+            print(f"      > {line}")
+        for line in err.splitlines()[-5:]:
+            print(f"      ! {line}")
+    if req.get("summary"):
+        print("# " + ", ".join(req["summary"]))
+
+
+def main(argv):
+    args = parse_args(argv)
+    sock_path = args.socket or resolve_socket()
+
+    if args.list:
+        resp = json.loads(send_request(sock_path, {"op": "list", "client": args.client}))
+        for r in resp.get("requests", []):
+            print(f"{r['id']}  {r['status']:8} {r['client']:6} {r['created']}  {r['title']}")
+        return 0
+
+    if args.batch:
+        steps = []
+        with open(args.batch, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    node, _, cmd = line.partition(" ")
+                    st = {"node": node, "command": cmd.strip()}
+                    if args.timeout is not None:
+                        st["timeout"] = args.timeout
+                    steps.append(st)
+        req = {"op": "batch", "client": args.client, "title": args.title or os.path.basename(args.batch),
+               "steps": steps, "mode": args.mode, "parallel": args.parallel}
+        resp = json.loads(send_request(sock_path, req))
+        if resp.get("error"):
+            print(json.dumps(resp, indent=2, ensure_ascii=False))
+            return 77
+        print(f"# batch request {resp['id']}: {resp['status']}, hash {resp.get('hash')}")
+        done = wait_for(sock_path, args.client, resp["id"])
+        print_steps(done)
+        return 0 if done["status"] == "done" else 1
+
+    if args.policy:
+        line = send_request(sock_path, {"op": "policy", "client": args.client})
+        try:
+            print(json.dumps(json.loads(line), indent=2, ensure_ascii=False))
+        except json.JSONDecodeError:
+            print(line)
+        return 0
+
+    req = {"op": "run", "client": args.client, "node": args.node, "command": " ".join(args.command)}
+    if args.timeout is not None:
+        req["timeout"] = args.timeout
+
+    line = send_request(sock_path, req)
+    try:
+        first = json.loads(line)
+    except json.JSONDecodeError:
+        first = {}
+    if first.get("status") == "pending":
+        print(f"# approval required, request {first['id']} until {first.get('expires')} (push notification sent)")
+        done = wait_for(sock_path, args.client, first["id"])
+        print_steps(done)
+        if done["status"] in ("denied", "expired"):
+            return 77
+        return int(done.get("rc") or 0) if done["status"] in ("done", "failed") else 1
+
+    if args.raw:
+        print(line)
+        try:
+            return int(json.loads(line).get("rc", 0))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return 0
+
+    try:
+        env = json.loads(line)
+    except json.JSONDecodeError:
+        sys.stderr.write("broker-test: response is not valid JSON:\n")
+        print(line)
+        return 3
+
+    rc = env.get("rc", 0)
+    print(f"rc: {rc}")
+    if env.get("error"):
+        print(f"error: {env['error']}")
+    if "effect" in env:
+        print(f"effect: {env['effect']} (rule {env.get('rule')})")
+    if env.get("truncated"):
+        print("truncated: true (output truncated)")
+
+    stderr = env.get("stderr") or ""
+    if stderr.strip():
+        print("--- stderr ---")
+        print(stderr.rstrip("\n"))
+
+    stdout = env.get("stdout") or ""
+    if stdout.strip():
+        print("--- stdout ---")
+        try:
+            payload = json.loads(stdout)
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        except json.JSONDecodeError:
+            print(stdout.rstrip("\n"))
+
+    return int(rc) if isinstance(rc, int) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

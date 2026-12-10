@@ -1,0 +1,33 @@
+# dc app ntfy: push server for approvals (dc-access) and later other notifications.
+# Internal only via Traefik (http://ntfy.example.intra), no published port.
+services:
+  ntfy:
+    image: binwiederhier/ntfy:v2.38.4
+    restart: unless-stopped
+    container_name: ${DC_ENV_NAME}
+    hostname: ${DC_ENV_NAME}
+    command: serve
+    environment:
+      - TZ=Europe/Berlin
+    volumes:
+      - ${DC_VOL_cfg}:/etc/ntfy:ro          # server.yml
+      - ${DC_VOL_var}:/var/lib/ntfy         # user.db (users, permissions, tokens), cache.db
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --tries=1 http://localhost:80/v1/health -O - | grep -q '\"healthy\":true'"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.${DC_ENV_NAME}.entrypoints=http"
+      - "traefik.http.routers.${DC_ENV_NAME}.rule=Host(`${DC_ENV_TRAEFIK_URL}`)"
+      - "traefik.http.services.${DC_ENV_NAME}.loadbalancer.server.port=${DC_ENV_TRAEFIK_PORT}"
+      - "traefik.docker.network=${DC_ENV_TRAEFIK_NET}"
+    networks:
+      - traefik
+
+networks:
+  traefik:
+    name: ${DC_ENV_TRAEFIK_NET}
+    external: true

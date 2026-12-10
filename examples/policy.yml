@@ -1,0 +1,50 @@
+# Policy of the dc broker -> ${DC_VOL_cfg}/policy.yml (reload: docker kill -s HUP dc-access)
+# First matching rule wins, otherwise default. Details: README "Policy", GET /help of the API.
+# The rules below are examples; adapt clients, nodes and commands to your setup.
+default: approve            # no rule matches -> request, approval via ntfy push (without ntfy: denied)
+approval_timeout: 600       # without a tap, the request expires after 10 min
+batch_max_steps: 50         # batch request: at most 50 steps
+batch_max_parallel: 4       # batch request: at most 4 nodes (ssh targets) at the same time
+
+rules:
+  - effect: deny
+    nodes: ["*"]
+    commands: ["reboot", "poweroff"]
+
+  # root on the manager (broker-test, docker exec) may do anything except deny
+  - effect: allow
+    clients: [host]
+    nodes: ["*"]
+    commands: ["*"]
+
+  # Agent: read-only dc queries, only on dcc nodes (only they run the dc framework;
+  # type dc is a worker without dc; type from node.yml)
+  - effect: allow
+    clients: [agent]
+    nodes: ["*"]
+    node_types: [dcc]
+    commands:
+      - "dc ls apps --json"
+      - "dc ls nodes --json"
+      - "dc ls images --json"
+
+  # Agent: one fixed script without arguments on one node. Only the exact command matches;
+  # arguments or chained commands fall back to default.
+  - effect: allow
+    clients: [agent]
+    nodes: [manager]
+    commands:
+      - "/usr/local/bin/list-updates"
+
+  # Agent: always with approval, single or as a batch request. Listed explicitly so that /policy shows
+  # the agent what it can request, and so these steps can be part of a batch. A parameter must match its
+  # regex completely; fixed text in the same word (--app={app}) is allowed.
+  - effect: approve
+    clients: [agent]
+    nodes: ["*"]
+    node_types: [dcc]
+    commands:
+      - "dc app {app} pull"
+      - "dc app {app} up"
+    params:
+      app: "web|wiki"                # fixed list: a new app is a deliberate policy change
